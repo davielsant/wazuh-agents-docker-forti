@@ -206,7 +206,7 @@ port_problem() {
 
 cmd_init() {
   require_docker
-  local had_env=0 old_version="" old_manager="" pass_prompt pass
+  local had_env=0 old_version="" old_manager=""
   if [ -f "$ENV_FILE" ]; then
     had_env=1
     load_env
@@ -215,6 +215,8 @@ cmd_init() {
     echo "Ya existe una configuración; Enter mantiene el valor actual."
   fi
 
+  # Only the manager address and the version are asked; everything else
+  # uses Wazuh's defaults (1514/tcp, enrollment on 1515 without password)
   echo "${C_B}Configuración del manager de Wazuh${C_RST}"
   local manager version server_ip
   while true; do
@@ -228,32 +230,13 @@ cmd_init() {
     warn "Use el formato X.Y.Z, por ejemplo 4.14.7"
   done
 
-  if [ -n "${WAZUH_REGISTRATION_PASSWORD:-}" ]; then
-    pass_prompt="Contraseña de inscripción (Enter = mantener, '-' = ninguna): "
-  else
-    pass_prompt="Contraseña de inscripción (Enter = ninguna): "
-  fi
-  while true; do
-    read -r -s -p "$pass_prompt" pass
-    echo
-    [[ "$pass" != *"'"* ]] && break
-    warn "La contraseña no puede contener comillas simples (')."
-  done
-  if [ -z "$pass" ]; then
-    pass="${WAZUH_REGISTRATION_PASSWORD:-}"
-  elif [ "$pass" = "-" ]; then
-    pass=""
-  fi
+  # Only used to print the FortiGate syslog configuration
+  server_ip="$(detect_server_ip)"
+  [ -n "$server_ip" ] || warn "No se pudo detectar la IP de este servidor; edite SERVER_IP en $ENV_FILE."
 
-  while true; do
-    ask server_ip "IP de este servidor (destino syslog de los FortiGate)" \
-      "${SERVER_IP:-$(detect_server_ip)}"
-    [ -n "$server_ip" ] && break
-  done
-
-  local mport="${WAZUH_MANAGER_PORT:-1514}" rport="${WAZUH_REGISTRATION_PORT:-1515}" p
+  local p
   if [ "$manager" != "wazuh-manager" ]; then
-    for p in "$mport" "$rport"; do
+    for p in 1514 1515; do
       if tcp_reachable "$manager" "$p"; then
         ok "Manager accesible en $manager:$p"
       else
@@ -263,32 +246,25 @@ cmd_init() {
   fi
 
   echo
-  echo "  Manager: $manager   Versión: $version   Servidor: $server_ip"
-  echo "  Puertos FortiGate: ${PORT_RANGE_START:-5140}-${PORT_RANGE_END:-5299}   Retención: ${LOG_RETENTION_DAYS:-2} días"
+  echo "  Manager: $manager (1514/tcp, inscripción 1515)   Versión: $version"
+  echo "  IP de este servidor: ${server_ip:-?}   Puertos FortiGate: 5140-5299   Retención: 2 días"
   confirm "¿Guardar esta configuración?" || die "Cancelado."
 
   local tmp
   tmp="$(mktemp "$BASE_DIR/.env.XXXXXX")"
   chmod 600 "$tmp"
-  {
-    echo "# Generado por forti-agent init — $(date '+%F %T')"
-    echo "WAZUH_VERSION=$version"
-    echo "WAZUH_MANAGER=$manager"
-    echo "WAZUH_MANAGER_PORT=$mport"
-    echo "WAZUH_PROTOCOL=${WAZUH_PROTOCOL:-tcp}"
-    echo "WAZUH_REGISTRATION_PORT=$rport"
-    [ -n "$pass" ] && echo "WAZUH_REGISTRATION_PASSWORD='$pass'"
-    echo "SERVER_IP=$server_ip"
-    echo "PORT_RANGE_START=${PORT_RANGE_START:-5140}"
-    echo "PORT_RANGE_END=${PORT_RANGE_END:-5299}"
-    echo "LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-2}"
-    local v
-    for v in WAZUH_REGISTRATION_SERVER WAZUH_KEEP_ALIVE_INTERVAL WAZUH_TIME_RECONNECT \
-             WAZUH_REGISTRATION_CA WAZUH_REGISTRATION_CERTIFICATE WAZUH_REGISTRATION_KEY; do
-      [ -n "${!v:-}" ] && echo "$v=${!v}"
-    done
-    true
-  } > "$tmp"
+  cat > "$tmp" <<EOF
+# Generado por forti-agent init — $(date '+%F %T')
+WAZUH_VERSION=$version
+WAZUH_MANAGER=$manager
+WAZUH_MANAGER_PORT=1514
+WAZUH_PROTOCOL=tcp
+WAZUH_REGISTRATION_PORT=1515
+SERVER_IP=$server_ip
+PORT_RANGE_START=5140
+PORT_RANGE_END=5299
+LOG_RETENTION_DAYS=2
+EOF
   mv "$tmp" "$ENV_FILE"
   ok "Configuración guardada en $ENV_FILE"
   audit "init manager=$manager version=$version server_ip=$server_ip"

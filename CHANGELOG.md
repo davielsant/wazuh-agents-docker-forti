@@ -6,6 +6,7 @@ Primera versión de *Wazuh agents system in Docker for Forti*.
 
 ### Añadido
 - Comando `forti-agent` con `init`, `add`, `remove`, `list`, `status`, `logs`, `show-config` y `upgrade`.
+- `init` solo pide la IP del manager y la versión de Wazuh; el resto usa los valores por defecto (1514/tcp, inscripción en 1515 sin contraseña).
 - `install.sh` para instalar el comando en `/usr/local/bin`.
 - Validación de nombre y puerto (rango 5140–5299, sin repetir y libre en el host).
 - Espera y verificación de la inscripción del agente al dar de alta, con el motivo si el manager la rechaza.

@@ -28,16 +28,24 @@ sudo ./install.sh
 sudo forti-agent init
 ```
 
-`init` pide:
+`init` pide solo dos datos:
 
 | Dato | Ejemplo |
 |---|---|
 | IP o hostname del manager de Wazuh | `172.31.27.50` |
-| Versión de Wazuh | `4.14.7` |
-| Contraseña de inscripción | vacía si el manager no la exige |
-| IP de este servidor | se detecta automáticamente |
+| Versión de Wazuh (igual a la del manager) | `4.14.7` |
 
-Comprueba la conexión con el manager, guarda la configuración en `.env` (permisos 600) y construye la imagen Docker. Puede volver a ejecutarse para cambiar datos; después de un cambio de manager o versión ejecute `sudo forti-agent upgrade`.
+Todo lo demás usa los valores por defecto de Wazuh:
+
+| Parámetro | Valor |
+|---|---|
+| Puerto del manager | `1514` |
+| Protocolo | `tcp` |
+| Puerto de inscripción | `1515`, sin contraseña |
+
+La IP de este servidor se detecta automáticamente; solo se usa para mostrar la configuración que se aplica en el FortiGate.
+
+`init` comprueba la conexión con el manager, guarda la configuración en `.env` y construye la imagen Docker. Puede volver a ejecutarse para cambiar la IP del manager o la versión; después ejecute `sudo forti-agent upgrade` para aplicarlo a las instancias existentes.
 
 ## Alta de un FortiGate
 
@@ -172,6 +180,6 @@ forti-agent logs acme-lima --syslog
 | Síntoma | Causa probable |
 |---|---|
 | `Duplicate agent name` | Ya existe un agente con ese nombre en el manager: elimínelo o use otro nombre |
-| `Invalid password` | La contraseña de inscripción no coincide: `sudo forti-agent init` |
+| `Invalid password` | El manager exige contraseña de inscripción; este sistema usa la inscripción por defecto, sin contraseña |
 | El agente no conecta | Revise conectividad a 1514/1515 y que la versión coincida con la del manager |
 | `ULTIMO_LOG` vacío | El FortiGate no envía o un firewall bloquea el puerto: `tcpdump -ni any port <puerto>` |
