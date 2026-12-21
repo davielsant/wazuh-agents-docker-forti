@@ -1,0 +1,11 @@
+# Configuración y datos locales (contienen secretos e infraestructura de clientes)
+.env
+.env.*
+!.env.example
+instances/*
+!instances/.gitkeep
+backups/
+.forti-agent.lock
+
+.claude/
+CLAUDE.md

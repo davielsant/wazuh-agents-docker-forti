@@ -1,0 +1,673 @@
+#!/usr/bin/env bash
+# forti-agent — one Wazuh agent container per FortiGate (syslog → agent → manager)
+set -euo pipefail
+
+VERSION="1.0.0"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+BASE_DIR="$(dirname "$SELF")"
+ENV_FILE="$BASE_DIR/.env"
+INSTANCES_DIR="$BASE_DIR/instances"
+TEMPLATES_DIR="$BASE_DIR/templates"
+LOCK_FILE="$BASE_DIR/.forti-agent.lock"
+AUDIT_LOG="/var/log/forti-agent.log"
+IMAGE_NAME="forti-agent"
+ENROLL_TIMEOUT=90
+
+if [ -t 1 ]; then
+  C_OK=$'\e[32m'; C_WARN=$'\e[33m'; C_ERR=$'\e[31m'; C_B=$'\e[1m'; C_RST=$'\e[0m'
+else
+  C_OK=""; C_WARN=""; C_ERR=""; C_B=""; C_RST=""
+fi
+
+# ---------------------------------------------------------------- helpers ---
+
+ok()   { printf '%s✔%s %s\n' "$C_OK" "$C_RST" "$*"; }
+warn() { printf '%s!%s %s\n' "$C_WARN" "$C_RST" "$*" >&2; }
+die()  { printf '%s✘%s %s\n' "$C_ERR" "$C_RST" "$*" >&2; exit 1; }
+audit() {
+  printf '%s %s %s\n' "$(date '+%F %T')" "${SUDO_USER:-${USER:-root}}" "$*" \
+    >> "$AUDIT_LOG" 2>/dev/null || true
+}
+
+# ask VAR "Pregunta" [valor_por_defecto]
+ask() {
+  local __var=$1 prompt=$2 def=${3:-} reply
+  [ -n "$def" ] && prompt="$prompt [$def]"
+  read -r -p "$prompt: " reply || { echo; die "Entrada interrumpida."; }
+  printf -v "$__var" '%s' "${reply:-$def}"
+}
+
+confirm() {
+  local reply
+  read -r -p "$1 [s/N]: " reply || { echo; die "Entrada interrumpida."; }
+  [[ "$reply" =~ ^[sSyY]$ ]]
+}
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 || die "Docker no está instalado."
+  docker compose version >/dev/null 2>&1 || die "Falta el plugin 'docker compose' (v2)."
+  docker info >/dev/null 2>&1 || die "Sin acceso a Docker. Ejecute con sudo."
+}
+
+load_env() {
+  [ -f "$ENV_FILE" ] || die "No hay configuración global. Ejecute primero: sudo forti-agent init"
+  set -a
+  # shellcheck source=/dev/null
+  . "$ENV_FILE"
+  set +a
+  WAZUH_VERSION="${WAZUH_VERSION:-4.14.7}"
+  PORT_RANGE_START="${PORT_RANGE_START:-5140}"
+  PORT_RANGE_END="${PORT_RANGE_END:-5299}"
+  LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-2}"
+}
+
+take_lock() {
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || die "Hay otra operación de forti-agent en curso."
+}
+
+render() {
+  local content kv
+  content="$(<"$1")"
+  shift
+  for kv in "$@"; do
+    content="${content//"{{${kv%%=*}}}"/${kv#*=}}"
+  done
+  printf '%s\n' "$content"
+}
+
+detect_server_ip() {
+  ip route get 1.1.1.1 2>/dev/null \
+    | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}'
+}
+
+tcp_reachable() {
+  timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
+}
+
+image_ref() { echo "${IMAGE_NAME}:${WAZUH_VERSION}"; }
+
+build_image() {
+  echo "Construyendo imagen $(image_ref) (puede tardar unos minutos)..."
+  docker build -t "$(image_ref)" --build-arg "WAZUH_VERSION=${WAZUH_VERSION}" "$BASE_DIR" \
+    || die "Falló la construcción de la imagen."
+  ok "Imagen $(image_ref) lista"
+}
+
+# ------------------------------------------------------------- instances ---
+
+valid_name()  { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]; }
+valid_group() { [[ -z "$1" || "$1" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]; }
+
+instance_exists() { [ -f "$INSTANCES_DIR/$1/.env" ]; }
+
+list_instances() {
+  local d
+  for d in "$INSTANCES_DIR"/*/; do
+    [ -f "${d}.env" ] && basename "$d"
+  done
+  return 0
+}
+
+instance_var() {
+  sed -n "s/^$2=//p" "$INSTANCES_DIR/$1/.env" | tail -n 1
+}
+
+require_instance() {
+  [ -n "${1:-}" ] || die "Indique el nombre de la instancia. Vea: forti-agent list"
+  instance_exists "$1" || die "No existe la instancia '$1'. Vea: forti-agent list"
+}
+
+compose_instance() {
+  local name=$1
+  shift
+  (
+    set -a
+    # shellcheck source=/dev/null
+    . "$ENV_FILE"
+    # shellcheck source=/dev/null
+    . "$INSTANCES_DIR/$name/.env"
+    set +a
+    docker compose --project-directory "$BASE_DIR" \
+      --env-file "$INSTANCES_DIR/$name/.env" -p "forti-$name" "$@"
+  )
+}
+
+container_state() {
+  docker inspect -f '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' \
+    "forti-$1" 2>/dev/null || echo "sin contenedor"
+}
+
+is_running() {
+  [ "$(docker inspect -f '{{.State.Running}}' "forti-$1" 2>/dev/null)" = "true" ]
+}
+
+agent_id() {
+  docker exec "forti-$1" sh -c "cut -d' ' -f1 /var/ossec/etc/client.keys 2>/dev/null | head -n 1" \
+    2>/dev/null || true
+}
+
+agent_conn() {
+  docker exec "forti-$1" sh -c \
+    "sed -n \"s/^status='\\(.*\\)'/\\1/p\" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null" \
+    2>/dev/null || true
+}
+
+last_log_time() {
+  docker exec "forti-$1" sh -c \
+    'f=$(ls -t /var/log/remote/*/*.log 2>/dev/null | head -n 1); [ -n "$f" ] && date -r "$f" "+%F %T"' \
+    2>/dev/null || true
+}
+
+# --------------------------------------------------------------- ports ---
+
+port_owner() {
+  local n
+  for n in $(list_instances); do
+    if [ "$(instance_var "$n" SYSLOG_PORT)" = "$1" ]; then
+      echo "$n"
+      return 0
+    fi
+  done
+  return 0
+}
+
+port_busy_on_host() {
+  ss -Htuln 2>/dev/null \
+    | awk -v p="$1" '{ n = split($5, a, ":"); if (a[n] == p) found = 1 } END { exit !found }'
+}
+
+next_free_port() {
+  local p
+  for ((p = PORT_RANGE_START; p <= PORT_RANGE_END; p++)); do
+    if [ -z "$(port_owner "$p")" ] && ! port_busy_on_host "$p"; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# prints the reason why a port cannot be used, or nothing if it is free
+port_problem() {
+  local p=$1 owner
+  if ! [[ "$p" =~ ^[0-9]+$ ]] || ((p < PORT_RANGE_START || p > PORT_RANGE_END)); then
+    echo "debe estar entre $PORT_RANGE_START y $PORT_RANGE_END"
+    return 0
+  fi
+  owner="$(port_owner "$p")"
+  if [ -n "$owner" ]; then
+    echo "ya lo usa la instancia '$owner'"
+  elif port_busy_on_host "$p"; then
+    echo "está en uso por otro servicio del servidor"
+  fi
+}
+
+# ------------------------------------------------------------- commands ---
+
+cmd_init() {
+  require_docker
+  local had_env=0 old_version="" old_manager="" pass_prompt pass
+  if [ -f "$ENV_FILE" ]; then
+    had_env=1
+    load_env
+    old_version="$WAZUH_VERSION"
+    old_manager="$WAZUH_MANAGER"
+    echo "Ya existe una configuración; Enter mantiene el valor actual."
+  fi
+
+  echo "${C_B}Configuración del manager de Wazuh${C_RST}"
+  local manager version server_ip
+  while true; do
+    ask manager "IP o hostname del manager de Wazuh" "${WAZUH_MANAGER:-}"
+    [[ "$manager" =~ ^[A-Za-z0-9.:-]+$ ]] && break
+    warn "Valor no válido."
+  done
+  while true; do
+    ask version "Versión de Wazuh (igual a la del manager)" "${WAZUH_VERSION:-4.14.7}"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+    warn "Use el formato X.Y.Z, por ejemplo 4.14.7"
+  done
+
+  if [ -n "${WAZUH_REGISTRATION_PASSWORD:-}" ]; then
+    pass_prompt="Contraseña de inscripción (Enter = mantener, '-' = ninguna): "
+  else
+    pass_prompt="Contraseña de inscripción (Enter = ninguna): "
+  fi
+  while true; do
+    read -r -s -p "$pass_prompt" pass
+    echo
+    [[ "$pass" != *"'"* ]] && break
+    warn "La contraseña no puede contener comillas simples (')."
+  done
+  if [ -z "$pass" ]; then
+    pass="${WAZUH_REGISTRATION_PASSWORD:-}"
+  elif [ "$pass" = "-" ]; then
+    pass=""
+  fi
+
+  while true; do
+    ask server_ip "IP de este servidor (destino syslog de los FortiGate)" \
+      "${SERVER_IP:-$(detect_server_ip)}"
+    [ -n "$server_ip" ] && break
+  done
+
+  local mport="${WAZUH_MANAGER_PORT:-1514}" rport="${WAZUH_REGISTRATION_PORT:-1515}" p
+  if [ "$manager" != "wazuh-manager" ]; then
+    for p in "$mport" "$rport"; do
+      if tcp_reachable "$manager" "$p"; then
+        ok "Manager accesible en $manager:$p"
+      else
+        warn "No se pudo conectar a $manager:$p (revise red/firewall)."
+      fi
+    done
+  fi
+
+  echo
+  echo "  Manager: $manager   Versión: $version   Servidor: $server_ip"
+  echo "  Puertos FortiGate: ${PORT_RANGE_START:-5140}-${PORT_RANGE_END:-5299}   Retención: ${LOG_RETENTION_DAYS:-2} días"
+  confirm "¿Guardar esta configuración?" || die "Cancelado."
+
+  local tmp
+  tmp="$(mktemp "$BASE_DIR/.env.XXXXXX")"
+  chmod 600 "$tmp"
+  {
+    echo "# Generado por forti-agent init — $(date '+%F %T')"
+    echo "WAZUH_VERSION=$version"
+    echo "WAZUH_MANAGER=$manager"
+    echo "WAZUH_MANAGER_PORT=$mport"
+    echo "WAZUH_PROTOCOL=${WAZUH_PROTOCOL:-tcp}"
+    echo "WAZUH_REGISTRATION_PORT=$rport"
+    [ -n "$pass" ] && echo "WAZUH_REGISTRATION_PASSWORD='$pass'"
+    echo "SERVER_IP=$server_ip"
+    echo "PORT_RANGE_START=${PORT_RANGE_START:-5140}"
+    echo "PORT_RANGE_END=${PORT_RANGE_END:-5299}"
+    echo "LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-2}"
+    local v
+    for v in WAZUH_REGISTRATION_SERVER WAZUH_KEEP_ALIVE_INTERVAL WAZUH_TIME_RECONNECT \
+             WAZUH_REGISTRATION_CA WAZUH_REGISTRATION_CERTIFICATE WAZUH_REGISTRATION_KEY; do
+      [ -n "${!v:-}" ] && echo "$v=${!v}"
+    done
+    true
+  } > "$tmp"
+  mv "$tmp" "$ENV_FILE"
+  ok "Configuración guardada en $ENV_FILE"
+  audit "init manager=$manager version=$version server_ip=$server_ip"
+
+  load_env
+  mkdir -p "$INSTANCES_DIR"
+  if docker image inspect "$(image_ref)" >/dev/null 2>&1; then
+    ok "La imagen $(image_ref) ya existe"
+  else
+    build_image
+  fi
+
+  if ((had_env)) && [ -n "$(list_instances)" ] \
+     && { [ "$old_version" != "$version" ] || [ "$old_manager" != "$manager" ]; }; then
+    warn "Hay instancias creadas con la configuración anterior."
+    warn "Ejecute 'sudo forti-agent upgrade' para recrearlas con la nueva."
+  fi
+  echo
+  echo "Siguiente paso: sudo forti-agent add"
+}
+
+usage_add() {
+  echo "Uso: forti-agent add [--name NOMBRE] [--port PUERTO] [--group GRUPO] [-y]"
+}
+
+cmd_add() {
+  local name="" port="" group="" group_set=0 yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name)  name="${2:-}"; shift 2 ;;
+      --port)  port="${2:-}"; shift 2 ;;
+      --group) group="${2:-}"; group_set=1; shift 2 ;;
+      -y|--yes) yes=1; shift ;;
+      -h|--help) usage_add; return 0 ;;
+      *) usage_add; die "Opción desconocida: $1" ;;
+    esac
+  done
+
+  require_docker
+  load_env
+  take_lock
+
+  # -y never prompts: the name is mandatory, port and group take their defaults
+  if ((yes)); then
+    [ -n "$name" ] || die "Con -y debe indicar --name."
+    group_set=1
+  fi
+
+  echo "${C_B}Nuevo FortiGate${C_RST}"
+
+  # Name
+  local from_flag=0
+  [ -n "$name" ] && from_flag=1
+  while true; do
+    [ -n "$name" ] || ask name "Nombre del Forti (minúsculas, números y guiones)"
+    if ! valid_name "$name"; then
+      warn "Nombre no válido: use a-z, 0-9 y '-', máximo 40 caracteres."
+    elif instance_exists "$name"; then
+      warn "Ya existe una instancia llamada '$name'."
+    elif docker inspect "forti-$name" >/dev/null 2>&1; then
+      warn "Ya existe un contenedor 'forti-$name' fuera de forti-agent."
+    else
+      break
+    fi
+    ((from_flag)) && exit 1
+    name=""
+  done
+
+  # Port
+  local suggested problem
+  suggested="$(next_free_port)" || die "No quedan puertos libres en $PORT_RANGE_START-$PORT_RANGE_END."
+  from_flag=0
+  [ -n "$port" ] && from_flag=1
+  ((yes)) && [ -z "$port" ] && port="$suggested"
+  while true; do
+    [ -n "$port" ] || ask port "Puerto" "$suggested"
+    problem="$(port_problem "$port")"
+    [ -z "$problem" ] && break
+    warn "Puerto $port: $problem."
+    ((from_flag)) && exit 1
+    port=""
+  done
+
+  # Group
+  if ((!group_set)); then
+    echo "  El grupo debe existir en el manager. Para crearlo, en el manager:"
+    echo "    /var/ossec/bin/agent_groups -a -g <grupo> -q"
+    echo "  Vacío = solo el grupo 'default'."
+  fi
+  from_flag=$group_set
+  while true; do
+    ((group_set)) || ask group "Grupo Wazuh"
+    valid_group "$group" && break
+    warn "Grupo no válido: use letras, números, '.', '_', '-' (varios separados por coma)."
+    ((from_flag)) && exit 1
+    group_set=0
+  done
+
+  echo
+  echo "  Agente: ${C_B}$name${C_RST}   Puerto: ${C_B}$port${C_RST} (udp/tcp)   Grupo: ${C_B}${group:-default}${C_RST}"
+  if ((!yes)); then
+    confirm "¿Crear?" || die "Cancelado."
+  fi
+
+  docker image inspect "$(image_ref)" >/dev/null 2>&1 || build_image
+
+  local dir="$INSTANCES_DIR/$name"
+  mkdir -p "$dir"
+  render "$TEMPLATES_DIR/instance.env" \
+    "CREATED_AT=$(date '+%F %T')" "NAME=$name" "PORT=$port" "GROUP=$group" > "$dir/.env"
+  chmod 600 "$dir/.env"
+
+  local out
+  if ! out="$(compose_instance "$name" up -d --no-build 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    warn "No se pudo iniciar el contenedor; deshaciendo."
+    compose_instance "$name" down -v --remove-orphans >/dev/null 2>&1 || true
+    rm -rf "$dir"
+    die "Instancia '$name' no creada."
+  fi
+  ok "Contenedor forti-$name iniciado"
+  audit "add name=$name port=$port group=${group:-default}"
+
+  if wait_enrollment "$name"; then
+    ok "Agente inscrito y conectado (ID $(agent_id "$name"))"
+  else
+    if ((!yes)) && confirm "¿Eliminar la instancia recién creada?"; then
+      compose_instance "$name" down -v --remove-orphans >/dev/null 2>&1 || true
+      rm -rf "$dir"
+      audit "add-rollback name=$name"
+      die "Instancia '$name' eliminada."
+    fi
+    warn "La instancia queda creada; revise con: forti-agent status $name"
+  fi
+
+  echo
+  print_fortigate_config "$name"
+}
+
+# waits until the agent reports 'connected'; prints the reason on failure
+wait_enrollment() {
+  local name=$1 waited=0 conn errors
+  printf 'Esperando inscripción en el manager'
+  while ((waited < ENROLL_TIMEOUT)); do
+    if ! is_running "$name"; then
+      echo
+      warn "El contenedor se detuvo. Últimas líneas:"
+      docker logs --tail 20 "forti-$name" >&2 || true
+      return 1
+    fi
+    conn="$(agent_conn "$name")"
+    if [ "$conn" = "connected" ]; then
+      echo
+      return 0
+    fi
+    errors="$(docker exec "forti-$name" grep -E 'ERROR.*(Duplicate|Invalid|password|Unable to add)' \
+      /var/ossec/logs/ossec.log 2>/dev/null | tail -n 3 || true)"
+    if [ -n "$errors" ]; then
+      echo
+      warn "El manager rechazó la inscripción:"
+      sed 's/^/    /' <<< "$errors" >&2
+      return 1
+    fi
+    printf '.'
+    sleep 3
+    waited=$((waited + 3))
+  done
+  echo
+  warn "El agente no se conectó en ${ENROLL_TIMEOUT}s. Últimos mensajes del agente:"
+  docker exec "forti-$name" tail -n 5 /var/ossec/logs/ossec.log 2>/dev/null | sed 's/^/    /' >&2 || true
+  return 1
+}
+
+print_fortigate_config() {
+  local name=$1
+  echo "${C_B}Configuración para el FortiGate '$name':${C_RST}"
+  render "$TEMPLATES_DIR/fortigate.txt" \
+    "SERVER_IP=${SERVER_IP:-<IP_DEL_SERVIDOR>}" "PORT=$(instance_var "$name" SYSLOG_PORT)"
+  echo "(Para TCP use 'set mode reliable' en lugar de 'set mode udp')"
+}
+
+cmd_remove() {
+  local name="" yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y|--yes) yes=1; shift ;;
+      -*) die "Opción desconocida: $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  require_docker
+  load_env
+  require_instance "$name"
+  take_lock
+
+  local id="" port size mp
+  is_running "$name" && id="$(agent_id "$name")"
+  port="$(instance_var "$name" SYSLOG_PORT)"
+  mp="$(docker volume inspect -f '{{.Mountpoint}}' "forti-${name}_logs" 2>/dev/null || true)"
+  size="$( [ -n "$mp" ] && du -sh "$mp" 2>/dev/null | cut -f1 || true)"
+
+  echo "Se eliminará de forma permanente:"
+  echo "  - Contenedor forti-$name y su red"
+  echo "  - Volúmenes forti-${name}_logs (${size:-?} de logs) y forti-${name}_keys"
+  echo "  - Carpeta $INSTANCES_DIR/$name"
+  echo "  El puerto $port quedará libre."
+  if ((!yes)); then
+    local reply
+    read -r -p "Escriba el nombre '$name' para confirmar: " reply
+    [ "$reply" = "$name" ] || die "Cancelado."
+  fi
+
+  compose_instance "$name" down -v --remove-orphans >/dev/null 2>&1 \
+    || warn "docker compose down devolvió error; se continúa con la limpieza."
+  rm -rf "${INSTANCES_DIR:?}/$name"
+  audit "remove name=$name port=$port agent_id=${id:-?}"
+  ok "Instancia '$name' eliminada"
+
+  echo
+  echo "El agente sigue registrado en el manager. Para eliminarlo, en el manager:"
+  if [ -n "$id" ]; then
+    echo "  /var/ossec/bin/manage_agents -r $id"
+  else
+    echo "  /var/ossec/bin/manage_agents -l   (buscar el ID de '$name')"
+    echo "  /var/ossec/bin/manage_agents -r <ID>"
+  fi
+}
+
+cmd_list() {
+  require_docker
+  load_env
+  local fmt="%-24s %-6s %-16s %-20s %-5s %-13s %s\n" n names
+  names="$(list_instances)"
+  if [ -z "$names" ]; then
+    echo "No hay instancias. Cree una con: sudo forti-agent add"
+  else
+    # shellcheck disable=SC2059
+    printf "$fmt" NOMBRE PUERTO GRUPO CONTENEDOR ID AGENTE ULTIMO_LOG
+    for n in $names; do
+      local id="-" conn="-" last="-"
+      if is_running "$n"; then
+        id="$(agent_id "$n")"; conn="$(agent_conn "$n")"; last="$(last_log_time "$n")"
+      fi
+      # shellcheck disable=SC2059
+      printf "$fmt" "$n" "$(instance_var "$n" SYSLOG_PORT)" \
+        "$(instance_var "$n" WAZUH_AGENT_GROUP | sed 's/^$/default/')" \
+        "$(container_state "$n")" "${id:--}" "${conn:--}" "${last:--}"
+    done
+  fi
+
+  local orphans="" c
+  for c in $(docker ps -a --format '{{.Names}}' --filter 'name=^forti-'); do
+    instance_exists "${c#forti-}" || orphans+=" $c"
+  done
+  [ -z "$orphans" ] || warn "Contenedores forti-* sin instancia:$orphans"
+}
+
+cmd_status() {
+  require_docker
+  load_env
+  require_instance "${1:-}"
+  local name=$1
+  echo "${C_B}$name${C_RST}"
+  echo "  Puerto:      $(instance_var "$name" SYSLOG_PORT) (udp/tcp)"
+  echo "  Grupo:       $(instance_var "$name" WAZUH_AGENT_GROUP | sed 's/^$/default/')"
+  echo "  Contenedor:  $(container_state "$name")"
+  if is_running "$name"; then
+    echo "  Agente ID:   $(agent_id "$name")"
+    echo "  Conexión:    $(agent_conn "$name")"
+    echo "  Último log:  $(last_log_time "$name")"
+    echo
+    echo "Últimos mensajes del agente:"
+    docker exec "forti-$name" tail -n 8 /var/ossec/logs/ossec.log 2>/dev/null | sed 's/^/  /' || true
+    echo
+    echo "Últimos logs recibidos del FortiGate:"
+    docker exec "forti-$name" sh -c \
+      'f=$(ls -t /var/log/remote/*/*.log 2>/dev/null | head -n 1); [ -n "$f" ] && tail -n 3 "$f" || echo "(ninguno)"' \
+      | cut -c1-200 | sed 's/^/  /'
+  fi
+}
+
+cmd_logs() {
+  require_docker
+  load_env
+  local name="" mode="container" follow=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --agent)  mode="agent"; shift ;;
+      --syslog) mode="syslog"; shift ;;
+      -f|--follow) follow="-f"; shift ;;
+      -*) die "Opción desconocida: $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  require_instance "$name"
+  case "$mode" in
+    container) docker logs --tail 100 ${follow:+"$follow"} "forti-$name" ;;
+    agent)     docker exec "forti-$name" tail -n 50 ${follow:+"$follow"} /var/ossec/logs/ossec.log ;;
+    syslog)    docker exec "forti-$name" sh -c "tail -n 50 $follow /var/log/remote/*/\$(date +%F).log" ;;
+  esac
+}
+
+cmd_show_config() {
+  load_env
+  require_instance "${1:-}"
+  print_fortigate_config "$1"
+}
+
+cmd_upgrade() {
+  require_docker
+  load_env
+  take_lock
+  local version names n
+  while true; do
+    ask version "Versión de Wazuh" "$WAZUH_VERSION"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+    warn "Use el formato X.Y.Z"
+  done
+  names="$(list_instances)"
+  echo "Se reconstruirá la imagen ${IMAGE_NAME}:$version y se recrearán las instancias:"
+  echo "  ${names:-(ninguna)}" | tr '\n' ' '
+  echo
+  confirm "¿Continuar?" || die "Cancelado."
+
+  if [ "$version" != "$WAZUH_VERSION" ]; then
+    sed -i "s/^WAZUH_VERSION=.*/WAZUH_VERSION=$version/" "$ENV_FILE"
+    WAZUH_VERSION="$version"
+  fi
+  build_image
+  local out
+  for n in $names; do
+    if out="$(compose_instance "$n" up -d --no-build --force-recreate 2>&1)"; then
+      ok "forti-$n recreado"
+    else
+      printf '%s\n' "$out" >&2
+      warn "Falló la recreación de forti-$n"
+    fi
+  done
+  audit "upgrade version=$version instances=$(echo "$names" | tr '\n' ',')"
+  echo "Compruebe el estado con: forti-agent list"
+}
+
+cmd_help() {
+  cat <<EOF
+forti-agent $VERSION — agentes Wazuh en Docker para FortiGate
+
+Uso: forti-agent <comando> [opciones]
+
+  init                    Configura el manager de Wazuh y construye la imagen
+  add                     Da de alta un FortiGate (pregunta nombre, puerto y grupo)
+      [--name N] [--port P] [--group G] [-y]
+  remove <nombre> [-y]    Elimina una instancia (contenedor, volúmenes y carpeta)
+  list                    Lista las instancias y su estado
+  status <nombre>         Estado detallado de una instancia
+  logs <nombre> [--agent|--syslog] [-f]
+                          Logs del contenedor, del agente o del syslog recibido
+  show-config <nombre>    Muestra la configuración a aplicar en el FortiGate
+  upgrade                 Cambia la versión de Wazuh y recrea todas las instancias
+  version                 Muestra la versión
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    init)        cmd_init "$@" ;;
+    add)         cmd_add "$@" ;;
+    remove|rm)   cmd_remove "$@" ;;
+    list|ls)     cmd_list "$@" ;;
+    status)      cmd_status "$@" ;;
+    logs)        cmd_logs "$@" ;;
+    show-config) cmd_show_config "$@" ;;
+    upgrade)     cmd_upgrade "$@" ;;
+    version|-v|--version) echo "forti-agent $VERSION" ;;
+    help|-h|--help) cmd_help ;;
+    *) cmd_help; die "Comando desconocido: $cmd" ;;
+  esac
+}
+
+main "$@"

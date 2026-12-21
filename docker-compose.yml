@@ -1,0 +1,50 @@
+services:
+  syslog-forwarder:
+    build:
+      context: .
+      args:
+        WAZUH_VERSION: ${WAZUH_VERSION:-4.14.7}
+    image: forti-agent:${WAZUH_VERSION:-4.14.7}
+    container_name: forti-${FORTI_NAME:?FORTI_NAME must be set}
+    restart: unless-stopped
+    ports:
+      - "${SYSLOG_PORT:?SYSLOG_PORT must be set}:514/udp"
+      - "${SYSLOG_PORT}:514/tcp"
+    volumes:
+      - logs:/var/log/remote
+      - keys:/var/ossec/keys
+    extra_hosts:
+      - "wazuh-manager:host-gateway"
+    environment:
+      - FORTI_NAME
+      - LOG_RETENTION_DAYS
+      - WAZUH_MANAGER
+      - WAZUH_MANAGER_PORT
+      - WAZUH_PROTOCOL
+      - WAZUH_REGISTRATION_SERVER
+      - WAZUH_REGISTRATION_PORT
+      - WAZUH_REGISTRATION_PASSWORD
+      - WAZUH_AGENT_NAME
+      - WAZUH_AGENT_GROUP
+      - WAZUH_AGENT_KEY
+      - WAZUH_AGENT_LABELS
+      - WAZUH_KEEP_ALIVE_INTERVAL
+      - WAZUH_TIME_RECONNECT
+      - WAZUH_REGISTRATION_CA
+      - WAZUH_REGISTRATION_CERTIFICATE
+      - WAZUH_REGISTRATION_KEY
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -x rsyslogd >/dev/null && /var/ossec/bin/wazuh-control status | grep -q 'wazuh-agentd is running'"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+volumes:
+  logs:
+  keys:

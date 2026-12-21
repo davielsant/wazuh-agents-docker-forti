@@ -1,0 +1,11 @@
+config log syslogd setting
+    set status enable
+    set server "{{SERVER_IP}}"
+    set port {{PORT}}
+    set mode udp
+    set facility local7
+    set format default
+end
+config log syslogd filter
+    set severity information
+end
