@@ -22,7 +22,7 @@ Todo se administra con el comando **`forti-agent`**.
 ## Instalación (una vez por servidor)
 
 ```bash
-git clone https://github.com/<usuario>/wazuh-agents-docker-forti.git
+git clone https://github.com/davielsant/wazuh-agents-docker-forti.git
 cd wazuh-agents-docker-forti
 sudo ./install.sh
 sudo forti-agent init
