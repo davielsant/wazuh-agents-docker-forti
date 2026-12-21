@@ -31,13 +31,6 @@ sed -i "s|WAZUH_AGENT_NAME_VAL|${WAZUH_AGENT_NAME}|g"                "$OSSEC_CON
 sed -i "s|WAZUH_KEEP_ALIVE_VAL|${WAZUH_KEEP_ALIVE_INTERVAL}|g"       "$OSSEC_CONF"
 sed -i "s|WAZUH_TIME_RECONNECT_VAL|${WAZUH_TIME_RECONNECT}|g"        "$OSSEC_CONF"
 
-# Optional: agent group
-if [ -n "${WAZUH_AGENT_GROUP:-}" ]; then
-  sed -i "s|WAZUH_AGENT_GROUP_VAL|${WAZUH_AGENT_GROUP}|g" "$OSSEC_CONF"
-else
-  sed -i "/<groups>WAZUH_AGENT_GROUP_VAL<\/groups>/d" "$OSSEC_CONF"
-fi
-
 # Optional: custom labels — "key=value,key2=value2" → <label key="key">value</label>
 # Labels are attached to every event this agent sends and show up as agent.labels.*
 if [ -n "${WAZUH_AGENT_LABELS:-}" ]; then

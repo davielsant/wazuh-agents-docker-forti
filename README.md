@@ -2,7 +2,7 @@
 
 Monitoriza varios FortiGate con Wazuh **como agentes independientes**, aunque los FortiGate no admitan instalar el agente.
 
-Cuando varios FortiGate envían syslog directamente al manager, todos sus eventos llegan como `agent.id: 000` y no se pueden agrupar por cliente. Este sistema levanta **un contenedor por FortiGate**: cada uno recibe el syslog de su equipo en un puerto propio y lo reenvía al manager con su propio agente Wazuh. Así cada FortiGate aparece como un agente distinto, con su nombre y su grupo.
+Cuando varios FortiGate envían syslog directamente al manager, todos sus eventos llegan como `agent.id: 000` y no se pueden agrupar por cliente. Este sistema levanta **un contenedor por FortiGate**: cada uno recibe el syslog de su equipo en un puerto propio y lo reenvía al manager con su propio agente Wazuh. Así cada FortiGate aparece como un agente distinto, con su propio nombre, y desde la interfaz web de Wazuh se agrupan por cliente como cualquier otro agente.
 
 ```
 FortiGate A ──syslog:5141──▶ [contenedor forti-a: rsyslog + agente Wazuh] ──┐
@@ -41,27 +41,20 @@ Comprueba la conexión con el manager, guarda la configuración en `.env` (permi
 
 ## Alta de un FortiGate
 
-**1. Cree el grupo en el manager** (si no existe). La inscripción falla si el grupo no existe:
-
-```bash
-# en el manager de Wazuh
-/var/ossec/bin/agent_groups -a -g acme -q
-```
-
-**2. Dé de alta el FortiGate:**
+**1. Dé de alta el FortiGate:**
 
 ```
 $ sudo forti-agent add
 Nuevo FortiGate
 Nombre del Forti (minúsculas, números y guiones): acme-lima
 Puerto [5141]:
-Grupo Wazuh: acme
 
-  Agente: acme-lima   Puerto: 5141 (udp/tcp)   Grupo: acme
+  Agente: acme-lima   Puerto: 5141 (udp/tcp)
 ¿Crear? [s/N]: s
 ✔ Contenedor forti-acme-lima iniciado
 Esperando inscripción en el manager.....
-✔ Agente inscrito y conectado (ID 012)
+✔ Agente inscrito y conectado (ID 012, grupo 'default')
+  Asígnele su grupo desde la interfaz web de Wazuh.
 
 Configuración para el FortiGate 'acme-lima':
 config log syslogd setting
@@ -71,20 +64,34 @@ config log syslogd setting
     ...
 ```
 
-**3. Aplique en el FortiGate** la configuración mostrada (también disponible con `forti-agent show-config acme-lima`).
+**2. Aplique en el FortiGate** la configuración mostrada (también disponible con `forti-agent show-config acme-lima`).
 
-También funciona sin preguntas, para automatizar:
+**3. Asigne el agente a su grupo** desde la interfaz web de Wazuh (ver la sección siguiente).
+
+También funciona sin preguntas, para automatizar (sin `--port` usa el puerto sugerido):
 
 ```bash
-sudo forti-agent add --name acme-lima --port 5141 --group acme -y
+sudo forti-agent add --name acme-lima -y
 ```
 
 Reglas:
 - **Nombre**: minúsculas, números y guiones (máx. 40). Es a la vez el nombre de la instancia y del agente en Wazuh, por lo que no debe existir ya en el manager.
 - **Puerto**: se sugiere el siguiente libre del rango. Se rechaza si ya lo usa otra instancia o cualquier otro servicio del servidor.
-- **Grupo**: uno o varios separados por coma. Vacío = solo `default`.
 
 Cada evento lleva además la etiqueta `agent.labels.device.type: fortigate`.
+
+## Asignar el agente a un grupo
+
+`forti-agent` no gestiona grupos: todos los FortiGate se inscriben en el grupo `default` y se organizan después desde la interfaz web de Wazuh, igual que cualquier otro agente:
+
+1. Menú ☰ → **Agents management** → **Groups**.
+2. Cree el grupo si no existe (por ejemplo, uno por cliente).
+3. Abra el grupo → **Manage agents** → añada el agente (por ejemplo `acme-lima`).
+
+Tenga en cuenta:
+- La asignación se conserva al reiniciar o recrear el contenedor (`upgrade`), porque el agente guarda su clave en el volumen `keys` y no se vuelve a inscribir.
+- Si da de baja un FortiGate y lo vuelve a dar de alta, tendrá un ID nuevo y habrá que asignarle de nuevo su grupo.
+- La configuración centralizada del grupo (`agent.conf`) se aplica también dentro del contenedor. Para los grupos de FortiGate déjela vacía: módulos como FIM, SCA o comandos remotos no tienen sentido en estos agentes.
 
 ## Baja de un FortiGate
 
@@ -92,7 +99,7 @@ Cada evento lleva además la etiqueta `agent.labels.device.type: fortigate`.
 sudo forti-agent remove acme-lima
 ```
 
-Pide escribir el nombre para confirmar y elimina contenedor, red, volúmenes (logs y clave del agente) y carpeta de la instancia; el puerto queda libre. **El agente sigue registrado en el manager**: el comando muestra cómo eliminarlo allí:
+Pide escribir el nombre para confirmar y elimina contenedor, red, volúmenes (logs y clave del agente) y carpeta de la instancia; el puerto queda libre. **El agente sigue registrado en Wazuh**: elimínelo desde la interfaz web (Agents management → seleccionar el agente → eliminar) o en el manager con el comando que muestra `remove`:
 
 ```bash
 # en el manager de Wazuh
@@ -103,7 +110,7 @@ Pide escribir el nombre para confirmar y elimina contenedor, red, volúmenes (lo
 
 | Comando | Descripción |
 |---|---|
-| `forti-agent list` | Instancias con puerto, grupo, estado del contenedor, ID y conexión del agente y último log recibido |
+| `forti-agent list` | Instancias con puerto, estado del contenedor, ID y conexión del agente y último log recibido |
 | `forti-agent status <nombre>` | Detalle de una instancia, últimos mensajes del agente y últimos logs recibidos |
 | `forti-agent logs <nombre> [--agent\|--syslog] [-f]` | Logs del contenedor, del agente Wazuh o del syslog recibido |
 | `forti-agent show-config <nombre>` | Configuración a aplicar en el FortiGate |
@@ -121,7 +128,7 @@ Todas las altas, bajas y cambios quedan registrados en `/var/log/forti-agent.log
 - **Retención**: cada hora se borran los logs locales con más de `LOG_RETENTION_DAYS` días (2 por defecto). Los eventos ya enviados quedan en Wazuh; el disco local solo hace de búfer.
 - Configuración:
   - `.env` — global (manager, versión, IP del servidor, rango de puertos, retención). Ver `.env.example`.
-  - `instances/<nombre>/.env` — por FortiGate (puerto, nombre, grupo, etiquetas).
+  - `instances/<nombre>/.env` — por FortiGate (puerto, nombre, etiquetas).
   - Ninguno de los dos se sube al repositorio.
 
 ## Configuración del FortiGate
@@ -164,7 +171,6 @@ forti-agent logs acme-lima --syslog
 
 | Síntoma | Causa probable |
 |---|---|
-| `Invalid group` al inscribir | El grupo no existe en el manager: créelo con `agent_groups -a -g <grupo>` |
 | `Duplicate agent name` | Ya existe un agente con ese nombre en el manager: elimínelo o use otro nombre |
 | `Invalid password` | La contraseña de inscripción no coincide: `sudo forti-agent init` |
 | El agente no conecta | Revise conectividad a 1514/1515 y que la versión coincida con la del manager |

@@ -96,8 +96,7 @@ build_image() {
 
 # ------------------------------------------------------------- instances ---
 
-valid_name()  { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]; }
-valid_group() { [[ -z "$1" || "$1" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]; }
+valid_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]; }
 
 instance_exists() { [ -f "$INSTANCES_DIR/$1/.env" ]; }
 
@@ -312,16 +311,15 @@ cmd_init() {
 }
 
 usage_add() {
-  echo "Uso: forti-agent add [--name NOMBRE] [--port PUERTO] [--group GRUPO] [-y]"
+  echo "Uso: forti-agent add [--name NOMBRE] [--port PUERTO] [-y]"
 }
 
 cmd_add() {
-  local name="" port="" group="" group_set=0 yes=0
+  local name="" port="" yes=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --name)  name="${2:-}"; shift 2 ;;
       --port)  port="${2:-}"; shift 2 ;;
-      --group) group="${2:-}"; group_set=1; shift 2 ;;
       -y|--yes) yes=1; shift ;;
       -h|--help) usage_add; return 0 ;;
       *) usage_add; die "Opción desconocida: $1" ;;
@@ -332,10 +330,9 @@ cmd_add() {
   load_env
   take_lock
 
-  # -y never prompts: the name is mandatory, port and group take their defaults
+  # -y never prompts: the name is mandatory, the port takes the suggested one
   if ((yes)); then
     [ -n "$name" ] || die "Con -y debe indicar --name."
-    group_set=1
   fi
 
   echo "${C_B}Nuevo FortiGate${C_RST}"
@@ -373,23 +370,8 @@ cmd_add() {
     port=""
   done
 
-  # Group
-  if ((!group_set)); then
-    echo "  El grupo debe existir en el manager. Para crearlo, en el manager:"
-    echo "    /var/ossec/bin/agent_groups -a -g <grupo> -q"
-    echo "  Vacío = solo el grupo 'default'."
-  fi
-  from_flag=$group_set
-  while true; do
-    ((group_set)) || ask group "Grupo Wazuh"
-    valid_group "$group" && break
-    warn "Grupo no válido: use letras, números, '.', '_', '-' (varios separados por coma)."
-    ((from_flag)) && exit 1
-    group_set=0
-  done
-
   echo
-  echo "  Agente: ${C_B}$name${C_RST}   Puerto: ${C_B}$port${C_RST} (udp/tcp)   Grupo: ${C_B}${group:-default}${C_RST}"
+  echo "  Agente: ${C_B}$name${C_RST}   Puerto: ${C_B}$port${C_RST} (udp/tcp)"
   if ((!yes)); then
     confirm "¿Crear?" || die "Cancelado."
   fi
@@ -399,7 +381,7 @@ cmd_add() {
   local dir="$INSTANCES_DIR/$name"
   mkdir -p "$dir"
   render "$TEMPLATES_DIR/instance.env" \
-    "CREATED_AT=$(date '+%F %T')" "NAME=$name" "PORT=$port" "GROUP=$group" > "$dir/.env"
+    "CREATED_AT=$(date '+%F %T')" "NAME=$name" "PORT=$port" > "$dir/.env"
   chmod 600 "$dir/.env"
 
   local out
@@ -411,10 +393,11 @@ cmd_add() {
     die "Instancia '$name' no creada."
   fi
   ok "Contenedor forti-$name iniciado"
-  audit "add name=$name port=$port group=${group:-default}"
+  audit "add name=$name port=$port"
 
   if wait_enrollment "$name"; then
-    ok "Agente inscrito y conectado (ID $(agent_id "$name"))"
+    ok "Agente inscrito y conectado (ID $(agent_id "$name"), grupo 'default')"
+    echo "  Asígnele su grupo desde la interfaz web de Wazuh."
   else
     if ((!yes)) && confirm "¿Eliminar la instancia recién creada?"; then
       compose_instance "$name" down -v --remove-orphans >/dev/null 2>&1 || true
@@ -431,7 +414,7 @@ cmd_add() {
 
 # waits until the agent reports 'connected'; prints the reason on failure
 wait_enrollment() {
-  local name=$1 waited=0 conn errors
+  local name=$1 waited=0 conn errors line
   printf 'Esperando inscripción en el manager'
   while ((waited < ENROLL_TIMEOUT)); do
     if ! is_running "$name"; then
@@ -450,7 +433,7 @@ wait_enrollment() {
     if [ -n "$errors" ]; then
       echo
       warn "El manager rechazó la inscripción:"
-      sed 's/^/    /' <<< "$errors" >&2
+      while IFS= read -r line; do printf '    %s\n' "$line" >&2; done <<< "$errors"
       return 1
     fi
     printf '.'
@@ -509,34 +492,35 @@ cmd_remove() {
   ok "Instancia '$name' eliminada"
 
   echo
-  echo "El agente sigue registrado en el manager. Para eliminarlo, en el manager:"
+  echo "El agente '$name' (ID ${id:-?}) sigue registrado en Wazuh. Elimínelo desde la"
+  echo "interfaz web o, en el manager:"
   if [ -n "$id" ]; then
     echo "  /var/ossec/bin/manage_agents -r $id"
   else
     echo "  /var/ossec/bin/manage_agents -l   (buscar el ID de '$name')"
     echo "  /var/ossec/bin/manage_agents -r <ID>"
   fi
+  echo "Si vuelve a dar de alta este FortiGate tendrá un ID nuevo y habrá que"
+  echo "asignarle de nuevo su grupo en la interfaz web."
 }
 
 cmd_list() {
   require_docker
   load_env
-  local fmt="%-24s %-6s %-16s %-20s %-5s %-13s %s\n" n names
+  local fmt="%-24s %-6s %-20s %-5s %-13s %s\n" n names
   names="$(list_instances)"
   if [ -z "$names" ]; then
     echo "No hay instancias. Cree una con: sudo forti-agent add"
   else
     # shellcheck disable=SC2059
-    printf "$fmt" NOMBRE PUERTO GRUPO CONTENEDOR ID AGENTE ULTIMO_LOG
+    printf "$fmt" NOMBRE PUERTO CONTENEDOR ID AGENTE ULTIMO_LOG
     for n in $names; do
       local id="-" conn="-" last="-"
       if is_running "$n"; then
         id="$(agent_id "$n")"; conn="$(agent_conn "$n")"; last="$(last_log_time "$n")"
       fi
       # shellcheck disable=SC2059
-      printf "$fmt" "$n" "$(instance_var "$n" SYSLOG_PORT)" \
-        "$(instance_var "$n" WAZUH_AGENT_GROUP | sed 's/^$/default/')" \
-        "$(container_state "$n")" "${id:--}" "${conn:--}" "${last:--}"
+      printf "$fmt" "$n" "$(instance_var "$n" SYSLOG_PORT)" "$(container_state "$n")" "${id:--}" "${conn:--}" "${last:--}"
     done
   fi
 
@@ -554,7 +538,6 @@ cmd_status() {
   local name=$1
   echo "${C_B}$name${C_RST}"
   echo "  Puerto:      $(instance_var "$name" SYSLOG_PORT) (udp/tcp)"
-  echo "  Grupo:       $(instance_var "$name" WAZUH_AGENT_GROUP | sed 's/^$/default/')"
   echo "  Contenedor:  $(container_state "$name")"
   if is_running "$name"; then
     echo "  Agente ID:   $(agent_id "$name")"
@@ -639,8 +622,8 @@ forti-agent $VERSION — agentes Wazuh en Docker para FortiGate
 Uso: forti-agent <comando> [opciones]
 
   init                    Configura el manager de Wazuh y construye la imagen
-  add                     Da de alta un FortiGate (pregunta nombre, puerto y grupo)
-      [--name N] [--port P] [--group G] [-y]
+  add                     Da de alta un FortiGate (pregunta nombre y puerto)
+      [--name N] [--port P] [-y]
   remove <nombre> [-y]    Elimina una instancia (contenedor, volúmenes y carpeta)
   list                    Lista las instancias y su estado
   status <nombre>         Estado detallado de una instancia
